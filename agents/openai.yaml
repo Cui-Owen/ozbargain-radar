@@ -1,4 +1,4 @@
 interface:
   display_name: "OzBargain Radar"
-  short_description: "广泛收录澳洲最新优惠与低票新帖；超市半价仅按需查询，支持单品评论"
-  default_prompt: "用 $ozbargain-radar 广泛查找今天的澳洲优惠，包含低票新帖，在对话里按品类分表，从重点到小众完整展示中文商品名与介绍、到手价、折扣和购买条件。"
+  short_description: "轻量高效的澳洲 OzBargain 优惠雷达：全站去重广扫、单品正文评论、超市按需查询与确定性表格渲染"
+  default_prompt: "用 $ozbargain-radar 扫描近 24 小时澳洲优惠（含低票新帖），通过脚本绑定渲染按品类分表展示。"
