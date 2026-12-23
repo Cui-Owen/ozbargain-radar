@@ -20,7 +20,16 @@ description: >-
 | 明确询问 Coles/Woolworths 超市半价或超市优惠 | `python3 scripts/ozb.py groceries --half-price-only --save-tmp`（可加 `--store coles\|woolworths`） |
 | 单品深度分析（完整正文 + 实质评论 + 查价链接，支持多节点并发） | `python3 scripts/ozb.py detail 节点ID或链接 [更多ID...]` |
 
-常用参数：`--atl-only`（仅帖子声称史低）、`--include-expired`（含过期/缺货/预告）、`--min-votes N`、`--limit N`（默认 0 不截断）。支持品类见 `python3 scripts/ozb.py scan --help`。
+常用参数：`--atl-only`（仅帖子声称史低）、`--include-expired`（含过期/缺货/预告）、`--min-votes N`、`--limit N`（默认 0 不截断）、`--relay URL` / `--direct`（覆盖中继设置）。支持品类见 `python3 scripts/ozb.py scan --help`。
+
+## 云端沙盒与本地中继（如 Meta Muse）
+
+- 若运行在云端数据中心 VM 中，直连 OzBargain 往往会触发 Cloudflare `403`；脚本首包遇 `403/429` 会立刻 fail-fast，避免无意义重试。
+- **推荐通过 Tailscale 连接用户家用机器上运行的只读中继**（`scripts/ozb_relay.py`）：
+  - 一次性写入持久配置（存放在 `~/.config/ozbargain-radar/relay.json`，不污染技能仓库）：
+    `python3 scripts/ozb.py config --relay <中继URL> [--token <Bearer令牌>]`
+  - 配置后（或设置环境变量 `OZB_RELAY_URL` / `OZB_RELAY_TOKEN`），所有 `scan` / `groceries` / `detail` 命令自动走中继，快照仍写入本机临时目录供 `render` 使用。
+- **降级止损**：若无中继且首次命令已报 `403` / `Cloudflare`，**不要连续再跑其他直连子命令撞墙**，立刻改用公开搜索补读或提示用户开启中继，并如实交代覆盖范围。
 
 ## 输出流程
 

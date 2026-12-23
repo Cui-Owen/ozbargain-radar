@@ -59,6 +59,23 @@ python3 scripts/ozb.py detail 981477
 python3 scripts/ozb.py render --snapshot /tmp/ozbargain-radar/snapshot-xxx.json --notes -
 ```
 
+## 云端 Agent 只读中继（配合 Tailscale）
+
+若在云端沙盒（如 Meta Muse）运行本 skill，数据中心出口 IP 常会触发 OzBargain 的 Cloudflare `403`。可在家用/住宅网络机器上启动纯标准库只读中继，并通过 `tailscale serve` 仅在私有 Tailnet 内暴露：
+
+```bash
+# 1. 在住宅网络主机上启动只读中继（默认仅监听 127.0.0.1:8765，内置 15 分钟缓存）
+python3 scripts/ozb_relay.py --host 127.0.0.1 --port 8765 --token-file ~/.config/ozbargain-radar/relay.token
+
+# 2. 通过 Tailscale Serve 仅在私有 Tailnet 暴露（非公网）
+tailscale serve --bg http://127.0.0.1:8765
+
+# 3. 在云端 Agent（如 Muse）中一次性写入中继配置
+python3 scripts/ozb.py config --relay https://<your-node>.<your-tailnet>.ts.net --token "<your-token>"
+```
+
+之后所有 `scan` / `groceries` / `detail` 命令将自动经由中继拉取数据并保留完整的本地快照与 `render` 渲染流程；加 `--direct` 可临时切回直连。
+
 ## 更新与测试
 
 ```bash

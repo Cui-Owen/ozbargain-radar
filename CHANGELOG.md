@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 — 2026-12-23
+
+面向云端沙盒智能体（如 Meta Muse）新增只读中继架构与 Cloudflare 403 快速止损，保持纯标准库零依赖：
+
+- **只读 HTTP 中继（`scripts/ozb_relay.py`）**：
+  - 提供 `/healthz`、`/v1/scan`、`/v1/groceries`、`/v1/detail` 四个纯 `GET` 只读端点，默认仅绑定 `127.0.0.1:8765`，适合部署在家用/住宅网络设备并配合 `tailscale serve` 在私有 Tailnet 内暴露给云端 Agent。
+  - 内置单飞去重 TTL 内存缓存（默认列表 15 分钟、详情 10 分钟，强制刷新最小冷却 60 秒）、可选 Bearer Token 鉴权（`--token-file` / `OZB_RELAY_TOKEN`），并对分类、商家域名、Feed URL 与数字节点 ID 执行严格白名单校验以杜绝 SSRF。
+- **客户端透明中继与持久配置（`scripts/ozb.py`）**：
+  - `scan`、`groceries`、`detail` 新增 `--relay`、`--relay-token`、`--direct`，自动按「CLI 参数 → 环境变量 `OZB_RELAY_URL` → `~/.config/ozbargain-radar/relay.json`」解析中继地址，不污染技能 Git 仓库。
+  - 新增 `ozb.py config --relay ... [--token ...] / --show / --clear` 子命令，自动以 `0600` 权限落盘并脱敏展示配置。
+- **Cloudflare 403/429 首包 Fail-Fast**：直连模式在并发扇出前先探测首个 RSS 源，遇到 `403/429` 或 `cf-mitigated: challenge` 立即中止剩余并发请求并给出清晰排障提示。
+
 ## 2.0.0 — 2026-12-12
 
 彻底重构为单入口轻量架构，显著降低提示词与运行体积、提升覆盖准确率与渲染可读性：

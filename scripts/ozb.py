@@ -22,6 +22,7 @@ from pathlib import Path
 OZB_BASE = "https://www.ozbargain.com.au"
 OZB_NS = "{https://www.ozbargain.com.au}"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) OzBargainRadar/2.0"
+DEFAULT_RELAY_CONFIG = Path.home() / ".config" / "ozbargain-radar" / "relay.json"
 
 # (slug, zh_name, core_scan, aliases_and_rss_names)
 CATEGORY_SPECS = [
@@ -77,9 +78,12 @@ FLAG_LABELS = {
 
 
 class FetchError(RuntimeError):
-    def __init__(self, url: str, message: str, status: int = 0):
+    def __init__(self, url: str, message: str, status: int = 0, cloudflare_blocked: bool = False):
         super().__init__(f"Unable to read {url}: {message}")
-        self.url, self.status, self.blocked = url, status, status in (403, 429)
+        self.url = url
+        self.status = status
+        self.cloudflare_blocked = cloudflare_blocked
+        self.blocked = status in (403, 429) or cloudflare_blocked
 
 
 def _ssl_context():
@@ -96,10 +100,196 @@ def http_get(url: str, timeout: int = 12) -> bytes:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             return resp.read()
     except urllib.error.HTTPError as exc:
-        hint = " (blocked/rate-limited; use browser or search fallback)" if exc.code in (403, 429) else ""
-        raise FetchError(url, f"HTTP {exc.code} {exc.reason}{hint}", status=exc.code) from exc
+        raw_hdrs = exc.headers or {}
+        hdrs = {str(k).lower(): str(v).lower() for k, v in raw_hdrs.items()} if hasattr(raw_hdrs, "items") else {}
+        cf_blocked = exc.code in (403, 429) and ("challenge" in hdrs.get("cf-mitigated", "") or "cloudflare" in hdrs.get("server", ""))
+        if cf_blocked:
+            hint = " (Cloudflare challenge; configure OZB_RELAY_URL/--relay or run from a non-datacenter network)"
+        elif exc.code in (403, 429):
+            hint = " (blocked/rate-limited; configure OZB_RELAY_URL/--relay or use browser/search fallback)"
+        else:
+            hint = ""
+        raise FetchError(url, f"HTTP {exc.code} {exc.reason}{hint}", status=exc.code, cloudflare_blocked=cf_blocked) from exc
     except Exception as exc:
         raise FetchError(url, str(exc)) from exc
+
+
+def _relay_config_path() -> Path:
+    override = os.environ.get("OZB_RELAY_CONFIG", "").strip()
+    return Path(override).expanduser() if override else DEFAULT_RELAY_CONFIG
+
+
+def _validate_relay_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Relay URL must be http:// or https:// with a host: {url}")
+    return clean
+
+
+def resolve_relay_config(relay_url: str = "", relay_token: str = "", direct: bool = False) -> tuple:
+    if direct:
+        return "", ""
+    url = (relay_url or os.environ.get("OZB_RELAY_URL", "")).strip()
+    token = (relay_token or os.environ.get("OZB_RELAY_TOKEN", "")).strip()
+    if not url and not os.environ.get("OZB_NO_RELAY_CONFIG"):
+        cfg_path = _relay_config_path()
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Invalid relay config {cfg_path}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError(f"Relay config {cfg_path} must be a JSON object")
+            url = str(data.get("relay_url") or "").strip()
+            if not token:
+                token = str(data.get("relay_token") or "").strip()
+    return _validate_relay_url(url), token
+
+
+def save_relay_config(relay_url: str = "", relay_token: str = None, clear: bool = False) -> dict:
+    cfg_path = _relay_config_path()
+    if clear:
+        cfg_path.unlink(missing_ok=True)
+        return {"config_path": str(cfg_path), "cleared": True}
+    existing = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    url = _validate_relay_url(relay_url) if relay_url else _validate_relay_url(str(existing.get("relay_url") or ""))
+    if not url:
+        raise ValueError("Provide --relay URL (e.g. https://owenstudio.tailnet.ts.net)")
+    token = str(existing.get("relay_token") or "") if relay_token is None else relay_token.strip()
+    payload = {"relay_url": url}
+    if token:
+        payload["relay_token"] = token
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+    return {
+        "config_path": str(cfg_path),
+        "relay_url": url,
+        "has_token": bool(token),
+    }
+
+
+def relay_get_json(relay_url: str, path: str, params: dict = None, token: str = "", timeout: int = 30):
+    base = _validate_relay_url(relay_url)
+    clean_params = {k: str(v) for k, v in (params or {}).items() if v is not None and str(v) != ""}
+    qs = urllib.parse.urlencode(clean_params)
+    full_url = f"{base}{path}?{qs}" if qs else f"{base}{path}"
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(full_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = f"HTTP {exc.code} {exc.reason}"
+        try:
+            body = json.loads(exc.read().decode("utf-8", errors="ignore"))
+            if isinstance(body, dict) and body.get("error"):
+                detail = f"HTTP {exc.code}: {body['error']}"
+        except Exception:
+            pass
+        raise RuntimeError(f"Relay request failed ({full_url}): {detail}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Unable to reach relay {base}: {exc}") from exc
+
+
+def relay_scan(
+    relay_url: str,
+    *,
+    token: str = "",
+    scope="all",
+    cats=None,
+    feeds=None,
+    store="",
+    popular=False,
+    hours=None,
+    since="",
+    max_pages=3,
+    min_votes=None,
+    include_expired=False,
+    atl_only=False,
+    include_supermarket_half_price=False,
+    query="",
+    limit=0,
+) -> dict:
+    params = {
+        "scope": scope,
+        "cat": ",".join(cats) if cats else "",
+        "feed": ",".join(feeds) if feeds else "",
+        "store": store,
+        "popular": "1" if popular else "",
+        "hours": "" if hours is None else str(hours),
+        "since": since,
+        "max_pages": str(max_pages),
+        "min_votes": "" if min_votes is None else str(min_votes),
+        "include_expired": "1" if include_expired else "",
+        "atl_only": "1" if atl_only else "",
+        "include_supermarket_half_price": "1" if include_supermarket_half_price else "",
+        "query": query,
+        "limit": str(limit) if limit else "",
+    }
+    return relay_get_json(relay_url, "/v1/scan", params=params, token=token)
+
+
+def relay_groceries(
+    relay_url: str,
+    *,
+    token: str = "",
+    store_filter="all",
+    half_price_only=False,
+    hours=0,
+    min_votes=None,
+    limit=0,
+) -> dict:
+    params = {
+        "store": store_filter,
+        "half_price_only": "1" if half_price_only else "",
+        "hours": str(hours) if hours else "",
+        "min_votes": "" if min_votes is None else str(min_votes),
+        "limit": str(limit) if limit else "",
+    }
+    return relay_get_json(relay_url, "/v1/groceries", params=params, token=token)
+
+
+def relay_detail(
+    relay_url: str,
+    targets: list,
+    *,
+    token: str = "",
+    comment_limit: int = 25,
+    include_price_lookup: bool = True,
+):
+    nids = []
+    for t in targets:
+        s = str(t).strip()
+        nid = s if s.isdigit() else extract_node_id(s)
+        if not nid or not nid.isdigit():
+            raise ValueError(f"Relay detail requires numeric node ID or OzBargain /node/<id> URL: {t}")
+        nids.append(nid)
+    params = {
+        "targets": ",".join(nids),
+        "comments": str(comment_limit),
+        "with_price_links": "1" if include_price_lookup else "0",
+    }
+    data = relay_get_json(relay_url, "/v1/detail", params=params, token=token)
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not items:
+        raise RuntimeError(f"Unexpected relay detail response from {relay_url}")
+    return items[0] if len(nids) == 1 else items
 
 
 def _extract_balanced_div(html_text: str, class_token: str) -> str:
@@ -381,25 +571,51 @@ def estimate_unit_price(title: str) -> str:
 
 def _fetch_feeds_parallel(targets: list, now: datetime) -> tuple:
     raw_items, warnings, ok, latest_oldest_ts = [], [], 0, None
+    if not targets:
+        return raw_items, warnings, ok, latest_oldest_ts
 
     def _one(target):
         label, url, slug = target
         return label, parse_rss_items(http_get(url), source_slug=slug, now=now)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as ex:
-        fut_map = {ex.submit(_one, t): t for t in targets}
+    def _record(label, parsed):
+        nonlocal ok, latest_oldest_ts
+        ok += 1
+        for p in parsed:
+            p["_feed_label"] = label
+        raw_items.extend(parsed)
+        if label == "latest":
+            ts = [x["_ts"] for x in parsed if x["_ts"] > 0]
+            if ts:
+                latest_oldest_ts = min(ts)
+
+    # Probe the first feed before fanning out so Cloudflare/rate-limit blocks fail fast.
+    first_label = targets[0][0]
+    try:
+        _, first_parsed = _one(targets[0])
+        _record(first_label, first_parsed)
+    except FetchError as exc:
+        warnings.append(f"{first_label} -> {exc}")
+        if exc.blocked:
+            if len(targets) > 1:
+                warnings.append(
+                    f"fail-fast: skipped {len(targets) - 1} remaining feeds after HTTP {exc.status} block"
+                )
+            return raw_items, warnings, ok, latest_oldest_ts
+    except Exception as exc:
+        warnings.append(f"{first_label} -> {exc}")
+
+    rest = targets[1:]
+    if not rest:
+        return raw_items, warnings, ok, latest_oldest_ts
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(rest))) as ex:
+        fut_map = {ex.submit(_one, t): t for t in rest}
         for fut in concurrent.futures.as_completed(fut_map):
             label = fut_map[fut][0]
             try:
                 _, parsed = fut.result()
-                ok += 1
-                for p in parsed:
-                    p["_feed_label"] = label
-                raw_items.extend(parsed)
-                if label == "latest":
-                    ts = [x["_ts"] for x in parsed if x["_ts"] > 0]
-                    if ts:
-                        latest_oldest_ts = min(ts)
+                _record(label, parsed)
             except Exception as exc:
                 warnings.append(f"{label} -> {exc}")
     return raw_items, warnings, ok, latest_oldest_ts
@@ -825,6 +1041,12 @@ def render_report(snapshot: dict, notes: list = None, batch_rows: int = 20, esca
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _add_relay_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--relay", default="", help="Read-only relay base URL (overrides OZB_RELAY_URL and relay.json)")
+    parser.add_argument("--relay-token", default="", help="Optional Bearer token for relay (overrides OZB_RELAY_TOKEN)")
+    parser.add_argument("--direct", action="store_true", help="Force direct OzBargain fetch, ignoring relay config")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -846,6 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=0)
     s.add_argument("--save", default="")
     s.add_argument("--save-tmp", action="store_true")
+    _add_relay_args(s)
 
     g = sub.add_parser("groceries", help="Scan Coles/Woolworths/groceries specials")
     g.add_argument("--store", default="all", help="all, coles, woolworths, aldi, iga, amazon")
@@ -855,11 +1078,13 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--limit", type=int, default=0)
     g.add_argument("--save", default="")
     g.add_argument("--save-tmp", action="store_true")
+    _add_relay_args(g)
 
     d = sub.add_parser("detail", help="Fetch full deal body, substantive comments, and price lookup links")
     d.add_argument("targets", nargs="+", help="One or more node IDs or OzBargain URLs")
     d.add_argument("--comments", type=int, default=None, help="Max substantive comments per deal (default: 25 single, 8 batch)")
     d.add_argument("--with-price-links", action="store_true", help="Include price lookup links in batch detail output")
+    _add_relay_args(d)
 
     r = sub.add_parser("render", help="Bind compact Chinese notes (JSON/JSONL) to snapshot -> Markdown tables")
     r.add_argument("--snapshot", required=True)
@@ -867,6 +1092,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--batch-rows", type=int, default=20)
     r.add_argument("--raw-dollar", action="store_true", help="Do not escape '$' to '\\$' (default escapes for KaTeX-safe Markdown)")
     r.add_argument("--output", default="")
+
+    c = sub.add_parser("config", help="View or save persistent relay settings (~/.config/ozbargain-radar/relay.json)")
+    c.add_argument("--relay", default="", help="Set persistent relay base URL")
+    c.add_argument("--token", default=None, help="Set persistent relay Bearer token (empty string clears token)")
+    c.add_argument("--show", action="store_true", help="Show effective relay settings (token masked)")
+    c.add_argument("--clear", action="store_true", help="Remove saved relay config file")
     return p
 
 
@@ -875,8 +1106,31 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
 
+    if args.command == "config":
+        if args.clear:
+            print(json.dumps(save_relay_config(clear=True), ensure_ascii=False, indent=2))
+            return 0
+        if args.relay or args.token is not None:
+            print(json.dumps(save_relay_config(relay_url=args.relay, relay_token=args.token), ensure_ascii=False, indent=2))
+            return 0
+        url, token = resolve_relay_config()
+        print(
+            json.dumps(
+                {
+                    "config_path": str(_relay_config_path()),
+                    "relay_url": url or None,
+                    "has_token": bool(token),
+                    "mode": "relay" if url else "direct",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
     if args.command == "scan":
-        payload = scan_deals(
+        relay_url, relay_token = resolve_relay_config(args.relay, args.relay_token, direct=args.direct)
+        scan_kwargs = dict(
             scope=args.scope,
             cats=[c.strip() for c in args.cat.split(",") if c.strip()] or None,
             feeds=[f.strip() for f in args.feed.split(",") if f.strip()] or None,
@@ -885,23 +1139,35 @@ def main(argv=None) -> int:
             atl_only=args.atl_only, include_supermarket_half_price=args.include_supermarket_half_price,
             query=args.query, limit=args.limit,
         )
+        payload = relay_scan(relay_url, token=relay_token, **scan_kwargs) if relay_url else scan_deals(**scan_kwargs)
         _save_snapshot(payload, path=args.save, use_tmp=args.save_tmp)
         print(format_compact_json(payload))
         return 0
 
     if args.command == "groceries":
-        payload = fetch_groceries(
+        relay_url, relay_token = resolve_relay_config(args.relay, args.relay_token, direct=args.direct)
+        groc_kwargs = dict(
             store_filter=args.store, half_price_only=args.half_price_only,
             hours=args.hours, min_votes=args.min_votes, limit=args.limit,
         )
+        payload = relay_groceries(relay_url, token=relay_token, **groc_kwargs) if relay_url else fetch_groceries(**groc_kwargs)
         _save_snapshot(payload, path=args.save, use_tmp=args.save_tmp)
         print(format_compact_json(payload))
         return 0
 
     if args.command == "detail":
+        relay_url, relay_token = resolve_relay_config(args.relay, args.relay_token, direct=args.direct)
         is_batch = len(args.targets) > 1
         cmt_limit = args.comments if args.comments is not None else (8 if is_batch else 25)
         with_links = (not is_batch) or args.with_price_links
+        if relay_url:
+            res = relay_detail(relay_url, args.targets, token=relay_token, comment_limit=cmt_limit, include_price_lookup=with_links)
+            if not is_batch:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                lines = [json.dumps(x, ensure_ascii=False, separators=(",", ":")) for x in res]
+                print("[\n  " + ",\n  ".join(lines) + "\n]")
+            return 0
         if not is_batch:
             result = fetch_detail(args.targets[0], comment_limit=cmt_limit, include_price_lookup=with_links)
             print(json.dumps(result, ensure_ascii=False, indent=2))

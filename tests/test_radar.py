@@ -1,10 +1,13 @@
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 import install
 import ozb
+import ozb_relay
 
 
 class FakeResponse:
@@ -229,6 +233,26 @@ class RadarV2Tests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=OSError("offline")):
             with self.assertRaisesRegex(RuntimeError, "All RSS feeds failed"):
                 ozb.scan_deals(scope="latest")
+
+    def test_cloudflare_403_fail_fast(self):
+        calls = []
+
+        def fake_open(req, **kwargs):
+            calls.append(req.full_url)
+            raise urllib.error.HTTPError(
+                req.full_url,
+                403,
+                "Forbidden",
+                {"server": "cloudflare", "cf-mitigated": "challenge"},
+                None,
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_open):
+            with self.assertRaises(RuntimeError) as ctx:
+                ozb.scan_deals(scope="all", hours=24)
+        self.assertEqual(len(calls), 1, msg="Must fail fast on first 403 probe instead of fanning out")
+        self.assertIn("Cloudflare challenge", str(ctx.exception))
+        self.assertIn("fail-fast", str(ctx.exception))
 
     def test_groceries_and_unit_prices(self):
         for title, expected in [
@@ -453,6 +477,228 @@ class RadarV2Tests(unittest.TestCase):
             )
             self.assertIn("### 电脑办公", proc.stdout)
             self.assertIn("[原帖](https://www.ozbargain.com.au/node/42)", proc.stdout)
+
+
+class RelayAndConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self._tmp.name) / "relay.json"
+        self.token = "test-secret-token-xyz"
+        self.server = ozb_relay.RelayServer(
+            ("127.0.0.1", 0),
+            token=self.token,
+            scan_ttl=300,
+            detail_ttl=300,
+            min_refresh_interval=60,
+            quiet=True,
+        )
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+        self._tmp.cleanup()
+
+    def test_relay_config_save_show_clear_and_precedence(self):
+        env_patch = {
+            "OZB_RELAY_CONFIG": str(self.cfg_path),
+            "OZB_RELAY_URL": "",
+            "OZB_RELAY_TOKEN": "",
+            "OZB_NO_RELAY_CONFIG": "",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            saved = ozb.save_relay_config(relay_url=f"{self.base_url}/", relay_token=self.token)
+            self.assertEqual(saved["relay_url"], self.base_url)
+            self.assertTrue(saved["has_token"])
+            self.assertNotIn("relay_token", saved)
+
+            url, tok = ozb.resolve_relay_config()
+            self.assertEqual((url, tok), (self.base_url, self.token))
+
+            # --direct bypasses saved config
+            self.assertEqual(ozb.resolve_relay_config(direct=True), ("", ""))
+
+            # Explicit --relay does not leak stored token from relay.json
+            self.assertEqual(ozb.resolve_relay_config(relay_url="https://other.ts.net"), ("https://other.ts.net", ""))
+
+            # Clear removes file
+            cleared = ozb.save_relay_config(clear=True)
+            self.assertTrue(cleared["cleared"])
+            self.assertFalse(self.cfg_path.exists())
+
+    def test_relay_health_auth_methods_and_ssrf_guards(self):
+        # /healthz works without auth
+        with urllib.request.urlopen(f"{self.base_url}/healthz", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["auth_required"])
+
+        # Missing Bearer token -> 401
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"{self.base_url}/v1/scan?scope=latest", timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+
+        # POST -> 405
+        post_req = urllib.request.Request(
+            f"{self.base_url}/v1/scan",
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(post_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 405)
+
+        # SSRF / injection attempts -> 400
+        bad_paths = [
+            "/v1/scan?feed=http://169.254.169.254/latest/meta-data",
+            "/v1/scan?feed=https://evil.example/deals/feed",
+            "/v1/scan?feed=https://www.ozbargain.com.au/../secret/feed",
+            "/v1/scan?store=localhost:8080",
+            "/v1/scan?cat=../../etc/passwd",
+            "/v1/groceries?store=evil",
+            "/v1/detail?targets=http://127.0.0.1:22",
+            "/v1/detail?targets=abc",
+        ]
+        for path in bad_paths:
+            with self.subTest(path=path):
+                req = urllib.request.Request(
+                    f"{self.base_url}{path}",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+
+    def test_relay_scan_groceries_detail_caching_and_cli_pipeline(self):
+        scan_calls = []
+        groc_calls = []
+        detail_calls = []
+
+        def fake_scan(**kwargs):
+            scan_calls.append(kwargs)
+            return {
+                "meta": {
+                    "kind": "scan",
+                    "scanned_at": "2026-12-23T09:00:00+00:00",
+                    "scope": kwargs["scope"],
+                    "hours": 0,
+                    "cutoff": None,
+                    "feeds_ok": 1,
+                    "feeds_failed": 0,
+                    "pages_fetched": 0,
+                    "supermarket_half_price_excluded": True,
+                    "total_deals": 1,
+                    "oldest_deal": "2026-12-23T18:00:00+11:00",
+                    "newest_deal": "2026-12-23T18:00:00+11:00",
+                    "warnings": [],
+                },
+                "deals": [
+                    {
+                        "node_id": "555",
+                        "title": "Relay SSD 2TB $179 @ Amazon AU",
+                        "link": "https://www.ozbargain.com.au/node/555",
+                        "merchant": "amazon.com.au",
+                        "category_zh": "电脑办公",
+                        "net_votes": 12,
+                        "comments": 3,
+                        "status": "active",
+                        "published": "2026-12-23T18:00:00+11:00",
+                        "published_short": "12-23 18:00",
+                    }
+                ],
+            }
+
+        def fake_groceries(**kwargs):
+            groc_calls.append(kwargs)
+            return {
+                "meta": {"kind": "groceries", "total_deals": 1, "warnings": []},
+                "deals": [
+                    {
+                        "node_id": "777",
+                        "title": "Half Price Coffee 500g $10 @ Coles",
+                        "link": "https://www.ozbargain.com.au/node/777",
+                        "merchant": "Coles",
+                        "store": "Coles",
+                        "category_zh": "超市半价",
+                        "net_votes": 20,
+                        "comments": 4,
+                        "status": "active",
+                        "published": "2026-12-23T17:00:00+11:00",
+                        "published_short": "12-23 17:00",
+                    }
+                ],
+            }
+
+        def fake_detail(target, comment_limit=25, include_price_lookup=True):
+            detail_calls.append((target, comment_limit, include_price_lookup))
+            if target == "9999":
+                return {"node_id": "9999", "url": "https://www.ozbargain.com.au/node/9999", "error": "HTTP 403", "blocked": True, "comments": []}
+            return {
+                "node_id": target,
+                "url": f"https://www.ozbargain.com.au/node/{target}",
+                "title": f"Deal {target}",
+                "merchant": "amazon.com.au",
+                "status": "active",
+                "net_votes": 10,
+                "votes_pos": 10,
+                "votes_neg": 0,
+                "flags": [],
+                "coupons": [],
+                "body": "Body text",
+                "total_comments_on_page": 0,
+                "substantive_count": 0,
+                "coverage": "Current page only",
+                "comments": [],
+            }
+
+        with (
+            patch.object(ozb, "scan_deals", side_effect=fake_scan),
+            patch.object(ozb, "fetch_groceries", side_effect=fake_groceries),
+            patch.object(ozb, "fetch_detail", side_effect=fake_detail),
+        ):
+            # 1. Scan miss -> hit cache on second call
+            r1 = ozb.relay_scan(self.base_url, token=self.token, scope="latest", hours=0)
+            r2 = ozb.relay_scan(self.base_url, token=self.token, scope="latest", hours=0)
+            self.assertEqual(len(scan_calls), 1)
+            self.assertTrue(r1["meta"]["via_relay"])
+            self.assertFalse(r1["meta"]["cached"])
+            self.assertTrue(r2["meta"]["cached"])
+            self.assertEqual(r2["deals"][0]["node_id"], "555")
+
+            # 2. Groceries via relay
+            g1 = ozb.relay_groceries(self.base_url, token=self.token, store_filter="coles", half_price_only=True)
+            self.assertEqual(len(groc_calls), 1)
+            self.assertEqual(g1["deals"][0]["node_id"], "777")
+
+            # 3. Detail single & batch caching, and error not cached
+            d1 = ozb.relay_detail(self.base_url, ["https://www.ozbargain.com.au/node/555"], token=self.token, comment_limit=8, include_price_lookup=False)
+            self.assertEqual(d1["node_id"], "555")
+            d_batch = ozb.relay_detail(self.base_url, ["555", "556"], token=self.token, comment_limit=8, include_price_lookup=False)
+            self.assertEqual([x["node_id"] for x in d_batch], ["555", "556"])
+            self.assertEqual(len(detail_calls), 2, msg="555 should be served from cache in batch")
+
+            # Error detail must NOT be cached
+            ozb.relay_detail(self.base_url, ["9999"], token=self.token)
+            ozb.relay_detail(self.base_url, ["9999"], token=self.token)
+            self.assertEqual(sum(1 for x in detail_calls if x[0] == "9999"), 2)
+
+            # 4. End-to-end CLI via relay.json -> --save-tmp -> render
+            env_patch = {"OZB_RELAY_CONFIG": str(self.cfg_path), "OZB_RELAY_URL": "", "OZB_RELAY_TOKEN": "", "OZB_NO_RELAY_CONFIG": ""}
+            with patch.dict(os.environ, env_patch, clear=False):
+                ozb.save_relay_config(relay_url=self.base_url, relay_token=self.token)
+                snap_file = Path(self._tmp.name) / "relay-snap.json"
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = ozb.main(["scan", "--scope", "latest", "--hours", "0", "--save", str(snap_file)])
+                self.assertEqual(rc, 0)
+                self.assertTrue(snap_file.is_file())
+                md = ozb.render_report(json.loads(snap_file.read_text(encoding="utf-8")), [{"id": "555", "p": 1, "zh": "2TB 固态硬盘特价"}])
+                self.assertIn("[原帖](https://www.ozbargain.com.au/node/555)", md)
 
 
 class InstallationTests(unittest.TestCase):
